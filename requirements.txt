@@ -125,6 +125,10 @@ protobuf==7.37.0
     #   googleapis-common-protos
     #   opentelemetry-proto
     #   qdrant-client
+psycopg==3.3.10
+    # via 05-backend (pyproject.toml)
+psycopg-binary==3.3.10
+    # via psycopg
 psycopg2==2.9.13
     # via 05-backend (pyproject.toml)
 pydantic==2.14.4
@@ -210,6 +214,8 @@ typing-inspection==0.4.5
     #   fastapi
     #   pydantic
     #   pydantic-settings
+tzdata==2026.6
+    # via psycopg
 urllib3==2.8.1
     # via
     #   qdrant-client
