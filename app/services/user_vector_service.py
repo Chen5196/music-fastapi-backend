@@ -1,128 +1,148 @@
 # app/services/user_vector_service.py
-
 import logging
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
-# === 模組匯入 ===
-from app.crud.crud_vector import VectorRepository
+from app.core.config import settings
 from app.crud.crud_user import get_user_history, get_users
+from app.crud.crud_vector import VectorRepository
 from app.services.song_service import SongService
 
 logger = logging.getLogger(__name__)
 
+
 class UserVectorService:
     """處理用戶向量相關的業務邏輯，包括推薦歌曲。"""
-    
-    def __init__(self, db: Session):
-        self.vector_repository = VectorRepository()
+
+    def __init__(self, db: Session, vector_repository: Optional[VectorRepository] = None):
         self.db = db
-        
-    def get_recommended_songs(self, user_id: str, limit: int) -> List[Dict[str, Any]]:
-        """
-        根據用戶 ID 提取推薦歌曲列表。
-        :param user_id: 準備提取推薦的用戶 ID。
-        :param limit: 推薦歌曲的數量限制。
-        :return: 推薦歌曲的詳細資訊列表。
-        """
+        self.song_service = SongService(db)
+        self.vector_repository = vector_repository or self._build_vector_repository()
+
+    @staticmethod
+    def _build_vector_repository() -> VectorRepository:
+        """優先將 config.py 的 Qdrant 設定傳入 VectorRepository（相容無參建構子）。"""
+        qdrant_url = (getattr(settings, "VECTOR_DATABASE_URL", "") or "").strip()
+        if not qdrant_url or qdrant_url == "http://localhost:6333":
+            host = getattr(settings, "QDRANT_HOST", "localhost")
+            port = getattr(settings, "QDRANT_PORT", 6333)
+            qdrant_url = f"http://{host}:{port}"
+
+        collection_name = (
+            getattr(settings, "QDRANT_COLLECTION_NAME", None)
+            or getattr(settings, "COLLECTION_NAME_USER_HISTORY", "user_song_vectors")
+        )
+        api_key = getattr(settings, "QDRANT_API_KEY", None)
+
         try:
-            # 1. 查詢用戶向量 (移除 await)
+            return VectorRepository(
+                url=qdrant_url,
+                api_key=api_key,
+                collection_name=collection_name,
+            )
+        except TypeError:
+            repo = VectorRepository()
+            for attr, val in (
+                ("url", qdrant_url),
+                ("qdrant_url", qdrant_url),
+                ("collection_name", collection_name),
+                ("api_key", api_key),
+            ):
+                if hasattr(repo, attr):
+                    setattr(repo, attr, val)
+            return repo
+
+    @staticmethod
+    def _serialize_song(song_details: Any) -> Dict[str, Any]:
+        if isinstance(song_details, dict):
+            return dict(song_details)
+        if hasattr(song_details, "model_dump"):
+            return song_details.model_dump()
+        if hasattr(song_details, "__dict__"):
+            return {
+                k: v for k, v in song_details.__dict__.items() if not k.startswith("_")
+            }
+        return {"data": song_details}
+
+    def _get_popular_songs_fallback(self, limit: int) -> List[Dict[str, Any]]:
+        """Qdrant 不可用或查無向量時的降級方案：改從 SongService 抓熱門歌曲。"""
+        for method_name in ("get_popular_songs", "get_top_songs", "list_songs", "get_songs"):
+            method = getattr(self.song_service, method_name, None)
+            if callable(method):
+                try:
+                    songs = method(limit=limit) if method_name != "list_songs" else method(skip=0, limit=limit)
+                    return [self._serialize_song(s) for s in (songs or [])[:limit]]
+                except Exception as exc:
+                    logger.warning("SongService.%s fallback failed: %s", method_name, exc)
+
+        # 最後保底：若 SongService 沒有熱門方法，改用既有 get_users 或空清單避免 500
+        return []
+
+    def get_recommended_songs(self, user_id: str, limit: int) -> List[Dict[str, Any]]:
+        """根據用戶 ID 提取推薦歌曲列表；向量服務異常時降級回傳熱門歌曲。"""
+        try:
             user_vector = self.vector_repository.search_vector_by_user_id(user_id)
             if not user_vector:
-                raise ValueError(f"No vector found for user ID: {user_id}. Cannot generate recommendations.")
-            
-            # 2. 搜尋相似用戶 (移除 await)
+                logger.warning("No vector found for user ID: %s; falling back to popular songs.", user_id)
+                return self._get_popular_songs_fallback(limit)
+
             similar_users = self._find_similar_users(user_vector, limit, user_id)
-            
             if not similar_users:
-                logger.info(f"No similar users found for user ID: {user_id}")
-                return []
+                logger.info("No similar users found for user ID: %s; falling back to popular songs.", user_id)
+                return self._get_popular_songs_fallback(limit)
 
-            # 3. 從相似用戶歷史紀錄中篩選推薦歌曲 (移除 await)
-            recommended_song_ids = self._get_recommendations_from_similar_users(user_id, similar_users)
-            
-            # 根據 limit 參數截取推薦歌曲 ID
-            recommended_song_ids = recommended_song_ids[:limit]
+            recommended_song_ids = self._get_recommendations_from_similar_users(user_id, similar_users)[:limit]
 
-            # 4. 獲取推薦歌曲的詳細資訊 (移除 await)
-            recommended_songs_details = []
+            recommended_songs_details: List[Dict[str, Any]] = []
             for song_id in recommended_song_ids:
                 song_details = self._fetch_song_details(song_id)
-                if song_details:  # 確保歌曲存在
-                    # 若 song_details 是 SQLModel / Pydantic 模型，調用 model_dump()；如果是 dict 則直接 append
-                    if hasattr(song_details, "model_dump"):
-                        recommended_songs_details.append(song_details.model_dump())
-                    elif hasattr(song_details, "__dict__"):
-                        recommended_songs_details.append(song_details.__dict__)
-                    else:
-                        recommended_songs_details.append(song_details)
-            
-            return recommended_songs_details
+                if song_details:
+                    recommended_songs_details.append(self._serialize_song(song_details))
 
-        except ValueError as ve:
-            logger.warning(f"Validation error in get_recommended_songs: {ve}")
-            raise
+            return recommended_songs_details or self._get_popular_songs_fallback(limit)
+
         except Exception as e:
-            logger.error(f"Unexpected error while generating recommendations for {user_id}: {e}")
-            raise RuntimeError(f"Failed to generate recommendations: {e}")
+            logger.warning(
+                "Vector recommendation failed for user %s (%s); falling back to popular songs.",
+                user_id,
+                e,
+            )
+            return self._get_popular_songs_fallback(limit)
 
     def _find_similar_users(self, user_vector: List[float], limit: int, user_id: str) -> List[str]:
-        """
-        內部方法：在 Qdrant 中搜尋與指定向量相似的用戶。
-        """
-        # 移除 await，直接呼叫同步方法
         search_result = self.vector_repository.search_similar_users(user_vector, limit + 1)
-        
-        # 從 Point 中提取 original_id (用戶 ID)，並排除自己
-        similar_users = []
+        similar_users: List[str] = []
         for point in search_result:
-            payload = getattr(point, 'payload', {}) or {}
-            orig_id = payload.get('original_id')
+            payload = getattr(point, "payload", {}) or {}
+            orig_id = payload.get("original_id")
             if orig_id and orig_id != user_id:
                 similar_users.append(orig_id)
-        
         return similar_users[:limit]
 
     def _get_recommendations_from_similar_users(
         self, user_id: str, similar_users_ids: List[str]
     ) -> List[str]:
-        """
-        內部方法：從相似用戶的歷史紀錄中篩選推薦歌曲。
-        """
-        # 從 PostgreSQL 獲取當前用戶歷史紀錄 (同步方法，無 await)
         user_history_songs = set(get_user_history(self.db, user_id))
         recommended_songs = set()
-        
+
         for similar_user_id in similar_users_ids:
-            # 從 PostgreSQL 獲取相似用戶歷史紀錄
             similar_user_history_songs = set(get_user_history(self.db, similar_user_id))
-            
-            # 找到相似用戶聽過但用戶未聽過的歌曲
-            new_recommendations = similar_user_history_songs - user_history_songs
-            recommended_songs.update(new_recommendations)
-            
+            recommended_songs.update(similar_user_history_songs - user_history_songs)
+
         return list(recommended_songs)
 
     def _fetch_song_details(self, song_id: str) -> Optional[Any]:
-        """
-        內部方法：從 PostgreSQL 獲取歌曲詳細資訊。
-        """
-        song_service = SongService(self.db)
-        song_details = song_service.get_song(song_id)
+        song_details = self.song_service.get_song(song_id)
         if not song_details:
-            logger.warning(f"Song with ID {song_id} not found in DB.")
+            logger.warning("Song with ID %s not found in DB.", song_id)
             return None
         return song_details
 
     def get_users(self, skip: int = 0, limit: int = 10) -> List[Dict[str, Any]]:
-        """
-        獲取所有用戶列表。
-        """
         if limit <= 0:
             raise ValueError("Limit must be a positive integer.")
-
         try:
             return get_users(self.db, skip=skip, limit=limit)
         except Exception as e:
-            logger.error(f"An error occurred while fetching users: {e}")
+            logger.error("An error occurred while fetching users: %s", e)
             raise RuntimeError(f"An error occurred while fetching users: {e}")
